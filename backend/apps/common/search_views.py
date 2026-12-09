@@ -3,7 +3,6 @@ from django.core.cache import cache
 from django.contrib.postgres.search import SearchQuery, SearchRank, TrigramSimilarity
 from django.db.models import Q, Value
 from django.db.models.functions import Greatest, Coalesce
-from django.utils.text import slugify
 from rest_framework import generics
 from rest_framework.exceptions import ValidationError
 from rest_framework.pagination import PageNumberPagination
@@ -129,22 +128,35 @@ class BaseSearchMixin:
             return qs[:limit] if limit else qs
 
         if category == 'track':
-            q_filter = Q(title__icontains=query) | Q(search_vector=search_query)
+            base_qs = (
+                Track.objects.filter(status=PublishStatus.PUBLISHED)
+                .select_related('album')
+                .prefetch_related('artists', 'album__main_artists')
+            )
+
+            direct_q = Q(title__icontains=query)
             if artist_ids:
-                q_filter |= (
+                direct_q |= (
                         Q(artists__id__in=artist_ids)
                         | Q(album__main_artists__id__in=artist_ids)
                 )
 
-            qs = (
-                Track.objects.filter(status=PublishStatus.PUBLISHED)
-                .select_related('album')
-                .prefetch_related('artists', 'album__main_artists')
-                .annotate(rank=Coalesce(SearchRank('search_vector', search_query), Value(0.0)))
-                .filter(q_filter)
-                .order_by('-rank', '-id')
-            )
-            return qs[:limit] if limit else qs
+            qs = base_qs.filter(direct_q).order_by('-id')
+            if limit:
+                qs = qs[:limit]
+            items = list(qs)
+
+            if limit and len(items) < limit:
+                seen_ids = [t.id for t in items]
+                extra_qs = (
+                    base_qs.filter(search_vector=search_query)
+                    .exclude(id__in=seen_ids)
+                    .annotate(rank=SearchRank('search_vector', search_query))
+                    .order_by('-rank', '-id')[: limit - len(items)]
+                )
+                items.extend(list(extra_qs))
+
+            return items
 
         if category == 'video':
             qs = (
