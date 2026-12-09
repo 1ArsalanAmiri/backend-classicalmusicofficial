@@ -106,70 +106,58 @@ class BaseSearchMixin:
 
         return context
 
-    def _build_queryset(self, query, category, matched_artist_ids=None):
+    def _build_queryset(self, query, category, matched_artist_ids=None, limit=None):
         search_query = SearchQuery(query, config='simple', search_type='websearch')
-        similarity_threshold = get_similarity_threshold(query)
         artist_ids = matched_artist_ids or []
 
         if category in ('album', 'playlist'):
             album_type = AlbumType.OFFICIAL if category == 'album' else AlbumType.EDITORIAL_PLAYLIST
-            q_filter = (
-                Q(title__icontains=query)
-                | Q(search_vector=search_query)
-                | Q(similarity__gt=similarity_threshold)
-            )
+            q_filter = Q(title__icontains=query) | Q(search_vector=search_query)
             if artist_ids:
                 q_filter |= Q(main_artists__id__in=artist_ids)
 
-            return (
+            qs = (
                 Album.objects.filter(
                     status=PublishStatus.PUBLISHED,
                     album_type=album_type,
                 )
                 .prefetch_related('main_artists')
-                .annotate(
-                    rank=Coalesce(SearchRank('search_vector', search_query), Value(0.0)),
-                    similarity=TrigramSimilarity('title', query),
-                )
+                .annotate(rank=Coalesce(SearchRank('search_vector', search_query), Value(0.0)))
                 .filter(q_filter)
-                .order_by('-rank', '-similarity', '-id')
+                .order_by('-rank', '-id')
             )
+            return qs[:limit] if limit else qs
 
         if category == 'track':
-            q_filter = (
-                Q(title__icontains=query)
-                | Q(search_vector=search_query)
-                | Q(similarity__gt=similarity_threshold)
-            )
+            q_filter = Q(title__icontains=query) | Q(search_vector=search_query)
             if artist_ids:
                 q_filter |= (
-                    Q(artists__id__in=artist_ids)
-                    | Q(album__main_artists__id__in=artist_ids)
+                        Q(artists__id__in=artist_ids)
+                        | Q(album__main_artists__id__in=artist_ids)
                 )
 
-            return (
+            qs = (
                 Track.objects.filter(status=PublishStatus.PUBLISHED)
                 .select_related('album')
                 .prefetch_related('artists', 'album__main_artists')
-                .annotate(
-                    rank=Coalesce(SearchRank('search_vector', search_query), Value(0.0)),
-                    similarity=TrigramSimilarity('title', query),
-                )
+                .annotate(rank=Coalesce(SearchRank('search_vector', search_query), Value(0.0)))
                 .filter(q_filter)
-                .order_by('-rank', '-similarity', '-id')
+                .order_by('-rank', '-id')
             )
+            return qs[:limit] if limit else qs
 
         if category == 'video':
-            return (
+            qs = (
                 Video.objects.filter(status=PublishStatus.PUBLISHED)
                 .prefetch_related('artists')
-                .annotate(similarity=TrigramSimilarity('title', query))
-                .filter(Q(title__icontains=query) | Q(similarity__gt=similarity_threshold))
-                .order_by('-similarity', '-id')
+                .filter(title__icontains=query)
+                .order_by('-id')
             )
+            return qs[:limit] if limit else qs
 
         if category == 'artist':
-            return (
+            threshold = get_similarity_threshold(query)
+            qs = (
                 Artist.objects.annotate(
                     similarity=Greatest(
                         TrigramSimilarity('name', query),
@@ -179,15 +167,17 @@ class BaseSearchMixin:
                 .filter(
                     Q(name__icontains=query)
                     | Q(nickname__icontains=query)
-                    | Q(similarity__gt=similarity_threshold)
+                    | Q(similarity__gt=threshold)
                 )
                 .order_by('-similarity', '-id')
             )
+            return qs[:limit] if limit else qs
 
-        return Post.objects.filter(
+        qs = Post.objects.filter(
             is_published=True,
             title__icontains=query,
         ).order_by('-created_at')
+        return qs[:limit] if limit else qs
 
 
 class GlobalSearchView(BaseSearchMixin, APIView):
@@ -232,7 +222,7 @@ class GlobalSearchView(BaseSearchMixin, APIView):
 
         results = {}
         for category in SINGLE_CATEGORIES:
-            qs = list(self._build_queryset(query, category, matched_artist_ids)[:limit])
+            qs = list(self._build_queryset(query, category, matched_artist_ids, limit=limit))
             serializer_class = self._serializer_class_for(category)
             context = self._context_for(request, category)
             results[category] = serializer_class(qs, many=True, context=context).data
