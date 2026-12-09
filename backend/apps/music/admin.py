@@ -34,6 +34,9 @@ logger = logging.getLogger(__name__)
 ALLOWED_ARCHIVE_EXTENSIONS = (".zip", ".rar")
 MAX_ARCHIVE_UPLOAD_BYTES = getattr(settings, "MAX_ARCHIVE_UPLOAD_BYTES", 10 * 1024 ** 3)  # ۱۰ گیگ
 
+MAX_FILENAME_LENGTH = 200
+MAX_AUDIO_ENTRY_NAME_LENGTH = 220
+AUDIO_EXTENSIONS_SET = {".mp3", ".flac", ".wav", ".m4a"}
 
 
 # =========================================================
@@ -73,9 +76,42 @@ def cleanup_stale_sessions(base_dir=None, now=None):
             pass
 
 
+def _validate_archive_entries(archive_path, ext):
+    """بررسی سریع محتوای آرشیو قبل از ثبت رکورد و اجرای تسک Celery."""
+    names = []
+    if ext == ".zip":
+        with zipfile.ZipFile(archive_path, "r") as zf:
+            for info in zf.infolist():
+                if not info.is_dir():
+                    names.append(info.filename)
+    elif ext == ".rar":
+        with rarfile.RarFile(archive_path, "r") as rf:
+            for info in rf.infolist():
+                if not info.is_dir():
+                    names.append(info.filename)
+
+    audio_names = [
+        os.path.basename(n) for n in names
+        if os.path.splitext(n)[1].lower() in AUDIO_EXTENSIONS_SET
+        and "__MACOSX" not in n.replace("\\", "/").split("/")
+        and not os.path.basename(n).startswith("._")
+    ]
+    if not audio_names:
+        return "هیچ فایل صوتی معتبری در آرشیو یافت نشد."
+
+    for base_name in audio_names:
+        if len(base_name) > MAX_AUDIO_ENTRY_NAME_LENGTH:
+            return f"طول نام فایل صوتی «{base_name[:50]}...» بیش از حد مجاز است."
+    return None
+
+
 def chunk_session_init(user_id, album_id, filename, size, base_dir=None):
     """(upload_id, None, None) یا (None, پیام خطا, کد HTTP)"""
-    filename = get_valid_filename(os.path.basename(filename or ""))
+    raw_base = os.path.basename(filename or "")
+    if len(raw_base) > MAX_FILENAME_LENGTH:
+        return None, f"طول نام فایل بیشتر از حد مجاز ({MAX_FILENAME_LENGTH} کاراکتر) است.", 400
+
+    filename = get_valid_filename(raw_base)
     ext = os.path.splitext(filename)[1].lower()
     if ext not in ALLOWED_ARCHIVE_EXTENSIONS:
         return None, "فرمت فایل پشتیبانی نمی‌شود. فقط zip و rar مجاز است.", 400
@@ -410,6 +446,13 @@ class AlbumAdmin(admin.ModelAdmin):
             if not archive_file:
                 return JsonResponse({'error': 'No file provided.'}, status=400)
 
+            raw_base = os.path.basename(archive_file.name or "")
+            if len(raw_base) > MAX_FILENAME_LENGTH:
+                return JsonResponse(
+                    {'error': f'طول نام فایل بیشتر از حد مجاز ({MAX_FILENAME_LENGTH} کاراکتر) است.'},
+                    status=400,
+                )
+
             # اعتبارسنجی زودهنگام: قبل از ساخت رکورد و ارسال تسک به Celery
             ext = os.path.splitext(archive_file.name)[1].lower()
             if ext not in ALLOWED_ARCHIVE_EXTENSIONS:
@@ -519,6 +562,20 @@ class AlbumAdmin(admin.ModelAdmin):
             if error:
                 message, received = error
                 return JsonResponse({'error': message, 'received': received}, status=status)
+
+            ext = os.path.splitext(meta["filename"])[1].lower()
+            entry_error = _validate_archive_entries(dst, ext)
+            if entry_error:
+                try:
+                    os.remove(dst)
+                except OSError:
+                    pass
+                for p in _session_files(upload_id)[:2]:
+                    try:
+                        os.remove(p)
+                    except OSError:
+                        pass
+                return JsonResponse({'error': entry_error}, status=400)
 
             part, meta_path, done_path = _session_files(upload_id)
             upload_record = None
