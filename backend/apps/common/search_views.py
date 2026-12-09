@@ -124,6 +124,7 @@ class BaseSearchMixin:
                 .annotate(rank=Coalesce(SearchRank('search_vector', search_query), Value(0.0)))
                 .filter(q_filter)
                 .order_by('-rank', '-id')
+                .distinct()
             )
             return qs[:limit] if limit else qs
 
@@ -141,7 +142,7 @@ class BaseSearchMixin:
                             Q(artists__id__in=artist_ids)
                             | Q(album__main_artists__id__in=artist_ids)
                     )
-                return list(base_qs.filter(direct_q).order_by('-id'))
+                return list(base_qs.filter(direct_q).order_by('-id').distinct())
 
             collected = []
             seen_ids = set()
