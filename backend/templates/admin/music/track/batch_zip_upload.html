@@ -11,6 +11,9 @@
     .error-box { margin-top: 15px; color: #721c24; background-color: #f8d7da; padding: 12px; border: 1px solid #f5c6cb; border-radius: 4px; display: none; white-space: pre-wrap; }
     .submit-row input.default { background-color: #417690; color: white; }
     #upload-form { display: block; }
+    .precheck-box { margin-top: 15px; padding: 12px; border-radius: 4px; display: none; white-space: pre-wrap; line-height: 1.8; }
+    .precheck-box.is-error { color: #721c24; background-color: #f8d7da; border: 1px solid #f5c6cb; }
+    .precheck-box.is-info { color: #0c5460; background-color: #d1ecf1; border: 1px solid #bee5eb; }
 </style>
 {% endblock %}
 
@@ -30,6 +33,9 @@
         </div>
     </form>
 
+    <!-- نتیجه‌ی بررسی فایل قبل از آپلود -->
+    <div class="precheck-box" id="precheck-box"></div>
+
     <!-- نمایشگر پیشرفت -->
     <div id="progress-container" style="display: none;">
         <div class="progress-wrapper" id="progress-wrapper" style="display: block;">
@@ -38,6 +44,7 @@
         <div class="status-text" id="status-text">در حال آپلود فایل...</div>
         <div class="error-box" id="error-box"></div>
         <button type="button" id="retry-btn" class="button" style="display: none; margin-top: 10px;">ادامه‌ی آپلود</button>
+        <button type="button" id="reset-btn" class="button" style="display: none; margin-top: 10px;">انتخاب فایل دیگر</button>
     </div>
 </div>
 
@@ -46,7 +53,7 @@ document.addEventListener('DOMContentLoaded', function() {
     const CHUNK_URL = "{% url 'admin:album_chunk_upload' album.id %}";
     const MAX_BYTES = 10 * 1024 * 1024 * 1024; // ۱۰ گیگابایت
     const MAX_RETRIES = 12;
-    const MAX_POLL_FAILURES = 5;
+    const MAX_POLL_FAILURES = 30;  // ~۱ دقیقه قطعی پشت‌سرهم تحمل می‌شود (ری‌استارت سرور و ...)
     const STATUS_LABELS = {
         pending: 'در صف پردازش',
         extracting: 'در حال استخراج آرشیو',
@@ -62,8 +69,13 @@ document.addEventListener('DOMContentLoaded', function() {
     const errorBox = document.getElementById('error-box');
     const fileInput = document.getElementById('archive_file');
     const retryBtn = document.getElementById('retry-btn');
+    const resetBtn = document.getElementById('reset-btn');
+    const precheckBox = document.getElementById('precheck-box');
 
     let uploading = false;
+    let checking = false;
+
+    resetBtn.onclick = function() { window.location.reload(); };
 
     window.addEventListener('beforeunload', function(e) {
         if (uploading) {
@@ -190,6 +202,169 @@ document.addEventListener('DOMContentLoaded', function() {
     }
     // ====================== END-CORE ======================
 
+    // ===================== BEGIN-PREFLIGHT =====================
+    // بررسی آرشیو «قبل از آپلود». ساختار zip (فهرست مرکزی) در انتهای فایل است و مرورگر می‌تواند
+    // فقط همان بخش را بخواند؛ پس حتی برای ۱۰ گیگ در چند ثانیه نتیجه می‌دهد و هیچ بایتی آپلود نمی‌شود.
+    const AUDIO_RE = /\.(mp3|flac|wav|m4a)$/i;
+    const ZIP_SUPPORTED_METHODS = [0, 8, 12, 14];  // stored, deflate, bzip2, lzma (پشتیبانی‌شده در پایتون)
+    const MAX_CD_BYTES = 256 * 1024 * 1024;
+    const MAX_NAME_BYTES = 200;
+
+    function shortName(n) { return n.length > 50 ? n.slice(0, 50) + '…' : n; }
+
+    async function readRange(file, start, end) {
+        return new DataView(await file.slice(start, end).arrayBuffer());
+    }
+
+    function decodeName(bytes, utf8Flag) {
+        try { return new TextDecoder('utf-8', {fatal: true}).decode(bytes); }
+        catch (e) { return utf8Flag ? new TextDecoder('utf-8').decode(bytes) : new TextDecoder('latin1').decode(bytes); }
+    }
+
+    function isMacJunk(name) {
+        const parts = name.replace(/\\/g, '/').split('/');
+        return parts.indexOf('__MACOSX') !== -1 || parts[parts.length - 1].startsWith('._');
+    }
+
+    async function findEndRecord(file) {
+        const tailLen = Math.min(file.size, 65535 + 22 + 20);
+        const tailStart = file.size - tailLen;
+        const dv = await readRange(file, tailStart, file.size);
+        for (let i = tailLen - 22; i >= 0; i--) {
+            if (dv.getUint32(i, true) === 0x06054b50) {
+                return {dv: dv, pos: i, absPos: tailStart + i, tailStart: tailStart};
+            }
+        }
+        return null;
+    }
+
+    async function readCentralDirectoryInfo(file) {
+        const eocd = await findEndRecord(file);
+        if (!eocd) return null;
+        const dv = eocd.dv, p = eocd.pos;
+        let total = dv.getUint16(p + 10, true);
+        let cdSize = dv.getUint32(p + 12, true);
+        let cdOffset = dv.getUint32(p + 16, true);
+        if (total === 0xFFFF || cdSize === 0xFFFFFFFF || cdOffset === 0xFFFFFFFF) {  // zip64
+            if (p < 20 || dv.getUint32(p - 20, true) !== 0x07064b50) return null;
+            const z64Pos = Number(dv.getBigUint64(p - 20 + 8, true));
+            if (z64Pos + 56 > file.size) return null;
+            const z = await readRange(file, z64Pos, z64Pos + 56);
+            if (z.getUint32(0, true) !== 0x06064b50) return null;
+            total = Number(z.getBigUint64(32, true));
+            cdSize = Number(z.getBigUint64(40, true));
+            cdOffset = Number(z.getBigUint64(48, true));
+        }
+        if (cdOffset + cdSize > eocd.absPos) return null;
+        return {total: total, cdSize: cdSize, cdOffset: cdOffset};
+    }
+
+    async function listZipEntries(file) {
+        const info = await readCentralDirectoryInfo(file);
+        if (!info) return null;
+        if (info.cdSize > MAX_CD_BYTES) throw new Error('فهرست داخلی آرشیو بیش‌ازحد بزرگ است.');
+        const dv = await readRange(file, info.cdOffset, info.cdOffset + info.cdSize);
+        const entries = [];
+        let p = 0;
+        while (p + 46 <= dv.byteLength && dv.getUint32(p, true) === 0x02014b50) {
+            const flags = dv.getUint16(p + 8, true);
+            const method = dv.getUint16(p + 10, true);
+            let csize = dv.getUint32(p + 20, true);
+            let usize = dv.getUint32(p + 24, true);
+            const nameLen = dv.getUint16(p + 28, true);
+            const extraLen = dv.getUint16(p + 30, true);
+            const commentLen = dv.getUint16(p + 32, true);
+            let offset = dv.getUint32(p + 42, true);
+            const nameBytes = new Uint8Array(dv.buffer, dv.byteOffset + p + 46, nameLen);
+            if (usize === 0xFFFFFFFF || csize === 0xFFFFFFFF || offset === 0xFFFFFFFF) {
+                let q = p + 46 + nameLen;
+                const qEnd = q + extraLen;
+                while (q + 4 <= qEnd) {
+                    const id = dv.getUint16(q, true), len = dv.getUint16(q + 2, true);
+                    if (id === 0x0001) {
+                        let r = q + 4;
+                        if (usize === 0xFFFFFFFF) { usize = Number(dv.getBigUint64(r, true)); r += 8; }
+                        if (csize === 0xFFFFFFFF) { csize = Number(dv.getBigUint64(r, true)); r += 8; }
+                        if (offset === 0xFFFFFFFF) { offset = Number(dv.getBigUint64(r, true)); r += 8; }
+                        break;
+                    }
+                    q += 4 + len;
+                }
+            }
+            const name = decodeName(nameBytes, !!(flags & 0x800));
+            entries.push({
+                name: name, nameBytes: nameLen, flags: flags, method: method,
+                csize: csize, usize: usize, offset: offset, isDir: name.endsWith('/')
+            });
+            p += 46 + nameLen + extraLen + commentLen;
+        }
+        if (entries.length !== info.total) return null;  // فهرست ناقص/خراب
+        return entries;
+    }
+
+    // خروجی: {errors: [...], warnings: [...], summary: '...'}
+    async function preflightArchive(file) {
+        const errors = [], warnings = [];
+        const lower = file.name.toLowerCase();
+        if (file.size === 0) return {errors: ['فایل انتخاب‌شده خالی است.'], warnings: [], summary: ''};
+
+        if (lower.endsWith('.rar')) {
+            const head = new Uint8Array(await file.slice(0, 8).arrayBuffer());
+            const rar4 = [0x52, 0x61, 0x72, 0x21, 0x1A, 0x07, 0x00].every(function(b, i) { return head[i] === b; });
+            const rar5 = [0x52, 0x61, 0x72, 0x21, 0x1A, 0x07, 0x01, 0x00].every(function(b, i) { return head[i] === b; });
+            if (!rar4 && !rar5) errors.push('این فایل یک آرشیو RAR معتبر نیست (سرآیند نامعتبر).');
+            else warnings.push('بررسی عمیق محتوای RAR قبل از آپلود ممکن نیست؛ برای کشف سریع خطا، فرمت ZIP توصیه می‌شود.');
+            return {errors: errors, warnings: warnings, summary: 'آرشیو RAR'};
+        }
+
+        let entries;
+        try {
+            entries = await listZipEntries(file);
+        } catch (e) {
+            return {errors: ['خواندن ساختار آرشیو ناموفق بود: ' + e.message], warnings: [], summary: ''};
+        }
+        if (!entries) {
+            return {errors: ['فایل ZIP خراب یا ناقص است (فهرست داخلی پیدا نشد). احتمالاً دانلود/ساخت آن کامل نشده؛ ' +
+                             'آن را دوباره بسازید یا دانلود کنید.'], warnings: [], summary: ''};
+        }
+
+        const audio = entries.filter(function(e) { return !e.isDir && AUDIO_RE.test(e.name) && !isMacJunk(e.name); });
+        if (audio.length === 0) {
+            errors.push('هیچ فایل صوتی (mp3 / flac / wav / m4a) داخل آرشیو پیدا نشد.');
+        }
+        const encrypted = audio.filter(function(e) { return e.flags & 1; });
+        if (encrypted.length) errors.push('آرشیو رمزدار است (' + encrypted.length + ' فایل). آرشیو را بدون رمز بسازید.');
+        const badMethod = audio.filter(function(e) { return ZIP_SUPPORTED_METHODS.indexOf(e.method) === -1; });
+        if (badMethod.length) errors.push('روش فشرده‌سازی ' + badMethod.length + ' فایل پشتیبانی نمی‌شود. آرشیو را با ZIP استاندارد (Deflate/Store) بسازید.');
+        const empty = audio.filter(function(e) { return e.usize === 0; });
+        if (empty.length) warnings.push(empty.length + ' فایل صوتی خالی است و نادیده گرفته می‌شود.');
+
+        // اعتبارسنجی سرآیند محلی هر فایل صوتی (کشف offsetهای خراب)؛ با خواندن ۳۰ بایتِ هر فایل
+        const bad = [];
+        const toCheck = audio.slice(0, 400);
+        for (let i = 0; i < toCheck.length; i += 20) {
+            const batch = toCheck.slice(i, i + 20);
+            const results = await Promise.all(batch.map(function(e) {
+                if (e.offset + 30 > file.size) return Promise.resolve(false);
+                return readRange(file, e.offset, e.offset + 4).then(function(d) { return d.getUint32(0, true) === 0x04034b50; });
+            }));
+            results.forEach(function(ok, j) { if (!ok) bad.push(batch[j].name); });
+        }
+        if (bad.length) errors.push('ساختار ' + bad.length + ' فایل داخل آرشیو خراب است (مثلاً «' + shortName(bad[0]) + '»). آرشیو را دوباره بسازید.');
+
+        const longNames = audio.filter(function(e) { return e.nameBytes > MAX_NAME_BYTES; });
+        if (longNames.length) warnings.push(longNames.length + ' فایل نام بسیار طولانی دارند؛ سرور نام آن‌ها را خودکار کوتاه می‌کند (مشکلی نیست).');
+        const ignored = entries.filter(function(e) { return !e.isDir; }).length - audio.length;
+        if (ignored > 0) warnings.push(ignored + ' فایل غیرصوتی (کاور، متن و ...) نادیده گرفته می‌شود.');
+
+        const totalAudio = audio.reduce(function(s, e) { return s + e.usize; }, 0);
+        return {
+            errors: errors, warnings: warnings,
+            summary: audio.length + ' فایل صوتی، حجم باز‌شده ' + formatSize(totalAudio)
+        };
+    }
+    // ====================== END-PREFLIGHT ======================
+
     // ---------- وابستگی‌های واقعی مرورگر ----------
     function parseResponse(response) {
         return response.json().then(
@@ -250,6 +425,7 @@ document.addEventListener('DOMContentLoaded', function() {
         progressContainer.style.display = 'block';
         retryBtn.style.display = 'none';
         errorBox.style.display = 'none';
+        resetBtn.style.display = 'none';
         statusText.style.color = '';
         progressBar.style.backgroundColor = '#007bff';
 
@@ -287,17 +463,27 @@ document.addEventListener('DOMContentLoaded', function() {
             pollCeleryProgress(data.progress_url);
         }).catch(function(err) {
             uploading = false;
-            showError((err && err.message ? err.message : 'خطای نامشخص') +
-                '\nآپلود تا همین‌جا روی سرور ذخیره شده است؛ با «ادامه‌ی آپلود» از همان نقطه ادامه می‌یابد.');
+            const msg = err && err.message ? err.message : 'خطای نامشخص';
             if (!err || !err.fatal) {
+                showError(msg + '\nآپلود تا همین‌جا روی سرور ذخیره شده است؛ با «ادامه‌ی آپلود» از همان نقطه ادامه می‌یابد.');
                 retryBtn.style.display = 'inline-block';
                 retryBtn.onclick = function() { startUpload(file); };
+            } else {
+                showError(msg);
             }
+            resetBtn.style.display = 'inline-block';
         });
     }
 
-    uploadForm.addEventListener('submit', function(event) {
+    function showPrecheck(lines, isError) {
+        precheckBox.className = 'precheck-box ' + (isError ? 'is-error' : 'is-info');
+        precheckBox.style.display = lines.length ? 'block' : 'none';
+        precheckBox.textContent = lines.join('\n');
+    }
+
+    uploadForm.addEventListener('submit', async function(event) {
         event.preventDefault();
+        if (checking || uploading) return;
         if (fileInput.files.length === 0) {
             alert('لطفا یک فایل را انتخاب کنید.');
             return;
@@ -305,13 +491,39 @@ document.addEventListener('DOMContentLoaded', function() {
         const file = fileInput.files[0];
         const lowerName = file.name.toLowerCase();
         if (!lowerName.endsWith('.zip') && !lowerName.endsWith('.rar')) {
-            alert('فقط فایل zip یا rar مجاز است.');
+            showPrecheck(['فقط فایل zip یا rar مجاز است.'], true);
             return;
         }
         if (file.size > MAX_BYTES) {
-            alert('حجم فایل (' + formatSize(file.size) + ') بیشتر از سقف مجاز ۱۰ گیگابایت است.');
+            showPrecheck(['حجم فایل (' + formatSize(file.size) + ') بیشتر از سقف مجاز ۱۰ گیگابایت است.'], true);
             return;
         }
+
+        // ---- بررسی محتوای آرشیو قبل از آپلود (بدون ارسال حتی یک بایت) ----
+        checking = true;
+        const submitBtn = uploadForm.querySelector('input[type=submit]');
+        submitBtn.disabled = true;
+        showPrecheck(['در حال بررسی ساختار و محتوای آرشیو...'], false);
+        let result;
+        try {
+            result = await preflightArchive(file);
+        } catch (e) {
+            // خودِ بررسی نباید مانع کار شود؛ اگر مرورگر نتوانست فایل را بخواند، سرور بررسی می‌کند.
+            console.error('preflight failed', e);
+            result = {errors: [], warnings: ['بررسی اولیه‌ی آرشیو در مرورگر انجام نشد؛ بررسی بعد از آپلود روی سرور انجام می‌شود.'], summary: ''};
+        }
+        checking = false;
+        submitBtn.disabled = false;
+
+        if (result.errors.length) {
+            showPrecheck(['❌ مشکل در فایل — آپلود انجام نشد:'].concat(result.errors.map(function(m) { return '• ' + m; }))
+                .concat(['', 'پس از رفع مشکل، فایل اصلاح‌شده را انتخاب کنید.']), true);
+            return;
+        }
+        const lines = [];
+        if (result.summary) lines.push('✅ فایل بررسی شد: ' + result.summary);
+        result.warnings.forEach(function(m) { lines.push('• ' + m); });
+        showPrecheck(lines, false);
         startUpload(file);
     });
 
@@ -329,8 +541,9 @@ document.addEventListener('DOMContentLoaded', function() {
                     const label = STATUS_LABELS[status] || data.status;
 
                     progressBar.style.backgroundColor = '#17a2b8';
-                    progressBar.style.width = data.progress + '%';
-                    progressBar.textContent = data.progress + '%';
+                    const pct = Math.max(0, Math.min(100, Number(data.progress) || 0));
+                    progressBar.style.width = pct + '%';
+                    progressBar.textContent = pct + '%';
                     statusText.textContent = 'وضعیت پردازش: ' + label;
 
                     if (status === 'completed') {
@@ -344,9 +557,11 @@ document.addEventListener('DOMContentLoaded', function() {
                             errorBox.style.display = 'block';
                             errorBox.textContent = data.error_log;
                         }
+                        resetBtn.style.display = 'inline-block';
                     } else if (status === 'failed' || status === 'error') {
                         clearInterval(interval);
                         showError('خطا در پردازش فایل: ' + (data.error_log || ''));
+                        resetBtn.style.display = 'inline-block';
                     }
                 })
                 .catch(err => {

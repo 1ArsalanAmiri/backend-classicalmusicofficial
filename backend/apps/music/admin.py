@@ -79,16 +79,19 @@ def cleanup_stale_sessions(base_dir=None, now=None):
 def _validate_archive_entries(archive_path, ext):
     """بررسی سریع محتوای آرشیو قبل از ثبت رکورد و اجرای تسک Celery."""
     names = []
-    if ext == ".zip":
-        with zipfile.ZipFile(archive_path, "r") as zf:
-            for info in zf.infolist():
-                if not info.is_dir():
-                    names.append(info.filename)
-    elif ext == ".rar":
-        with rarfile.RarFile(archive_path, "r") as rf:
-            for info in rf.infolist():
-                if not info.is_dir():
-                    names.append(info.filename)
+    try:
+        if ext == ".zip":
+            with zipfile.ZipFile(archive_path, "r") as zf:
+                for info in zf.infolist():
+                    if not info.is_dir():
+                        names.append(info.filename)
+        elif ext == ".rar":
+            with rarfile.RarFile(archive_path, "r") as rf:
+                for info in rf.infolist():
+                    if not info.is_dir():
+                        names.append(info.filename)
+    except (zipfile.BadZipFile, rarfile.Error, OSError, ValueError, RuntimeError) as exc:
+        return f"آرشیو خراب یا ناقص است و باز نشد: {type(exc).__name__}: {exc}"
 
     audio_names = [
         os.path.basename(n) for n in names
@@ -99,20 +102,24 @@ def _validate_archive_entries(archive_path, ext):
     if not audio_names:
         return "هیچ فایل صوتی معتبری در آرشیو یافت نشد."
 
-    for base_name in audio_names:
-        if len(base_name) > MAX_AUDIO_ENTRY_NAME_LENGTH:
-            return f"طول نام فایل صوتی «{base_name[:50]}...» بیش از حد مجاز است."
+    # نام طولانی فایل‌های صوتی دیگر خطا نیست: تسک Celery فایل‌ها را با نام کوتاه استخراج می‌کند
+    # و نام ذخیره‌شده روی storage را خودکار کوتاه می‌کند.
     return None
 
 
 def chunk_session_init(user_id, album_id, filename, size, base_dir=None):
     """(upload_id, None, None) یا (None, پیام خطا, کد HTTP)"""
-    raw_base = os.path.basename(filename or "")
-    if len(raw_base) > MAX_FILENAME_LENGTH:
-        return None, f"طول نام فایل بیشتر از حد مجاز ({MAX_FILENAME_LENGTH} کاراکتر) است.", 400
-
-    filename = get_valid_filename(raw_base)
-    ext = os.path.splitext(filename)[1].lower()
+    raw_base = os.path.basename((filename or "").replace("\\", "/"))
+    # نام آرشیو فقط برای نمایش/تشخیص پسوند است؛ روی دیسک با نام امن (uuid) ذخیره می‌شود،
+    # پس طول نام هرگز خطا نیست.
+    ext = os.path.splitext(raw_base)[1].lower()
+    try:
+        filename = get_valid_filename(raw_base)
+    except Exception:
+        filename = f"archive{ext}"
+    filename = filename[:150] if len(filename) > 150 else filename
+    if not filename.lower().endswith(ext):
+        filename = filename + ext
     if ext not in ALLOWED_ARCHIVE_EXTENSIONS:
         return None, "فرمت فایل پشتیبانی نمی‌شود. فقط zip و rar مجاز است.", 400
     if size <= 0:
@@ -189,7 +196,7 @@ def chunk_finalize(upload_id, meta, base_dir=None):
     if ext == ".rar" and not rarfile.is_rarfile(part):
         return None, None, ("فایل rar ناقص یا خراب است.", size), 400
 
-    rel_name = local_scratch_storage.get_available_name(f"tmp/archives/{meta['filename']}")
+    rel_name = local_scratch_storage.get_available_name(f"tmp/archives/{upload_id}{ext}")
     dst = local_scratch_storage.path(rel_name)
     os.makedirs(os.path.dirname(dst), exist_ok=True)
     try:
@@ -446,13 +453,6 @@ class AlbumAdmin(admin.ModelAdmin):
             if not archive_file:
                 return JsonResponse({'error': 'No file provided.'}, status=400)
 
-            raw_base = os.path.basename(archive_file.name or "")
-            if len(raw_base) > MAX_FILENAME_LENGTH:
-                return JsonResponse(
-                    {'error': f'طول نام فایل بیشتر از حد مجاز ({MAX_FILENAME_LENGTH} کاراکتر) است.'},
-                    status=400,
-                )
-
             # اعتبارسنجی زودهنگام: قبل از ساخت رکورد و ارسال تسک به Celery
             ext = os.path.splitext(archive_file.name)[1].lower()
             if ext not in ALLOWED_ARCHIVE_EXTENSIONS:
@@ -461,6 +461,7 @@ class AlbumAdmin(admin.ModelAdmin):
                 limit_gb = MAX_ARCHIVE_UPLOAD_BYTES / 1024 ** 3
                 return JsonResponse({'error': f'حجم فایل بیشتر از سقف مجاز ({limit_gb:.0f} گیگابایت) است.'}, status=413)
 
+            archive_file.name = f"{uuid.uuid4().hex}{ext}"  # نام امن؛ طول نام اصلی مهم نیست
             upload_record = AlbumArchiveUpload.objects.create(
                 album=album,
                 archive_file=archive_file,
