@@ -204,9 +204,13 @@ def process_album_archive_task(self, upload_record_id: int):
                         )
 
                         # -------- Metadata Extraction --------
-                        raw_title_list = audio_meta.get("title", [filename])
-                        raw_title = raw_title_list[0] if raw_title_list else filename
-                        safe_title = (str(raw_title) if raw_title is not None else "").strip() or "Untitled"
+                        try:
+                            raw_title_list = audio_meta.get("title", [filename]) if audio_meta else [filename]
+                            raw_title = raw_title_list[0] if raw_title_list else filename
+                            title_str = str(raw_title).strip() if raw_title is not None else ""
+                            safe_title = title_str or os.path.splitext(filename)[0] or "Untitled"
+                        except Exception:
+                            safe_title = os.path.splitext(filename)[0] or "Untitled"
 
                         safe_slug = _build_unique_track_slug(safe_title)
 
