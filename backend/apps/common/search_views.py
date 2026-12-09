@@ -134,29 +134,63 @@ class BaseSearchMixin:
                 .prefetch_related('artists', 'album__main_artists')
             )
 
-            direct_q = Q(title__icontains=query)
+            if not limit:
+                direct_q = Q(title__icontains=query)
+                if artist_ids:
+                    direct_q |= (
+                            Q(artists__id__in=artist_ids)
+                            | Q(album__main_artists__id__in=artist_ids)
+                    )
+                return list(base_qs.filter(direct_q).order_by('-id'))
+
+            collected = []
+            seen_ids = set()
+
+            # ۱) اگر آرتیست مچ شده، مستقیماً از جداول واسط IDها را بکش (بسیار سریع)
             if artist_ids:
-                direct_q |= (
-                        Q(artists__id__in=artist_ids)
-                        | Q(album__main_artists__id__in=artist_ids)
+                artist_track_ids = list(
+                    Track.objects.filter(
+                        Q(status=PublishStatus.PUBLISHED)
+                        & (
+                                Q(artists__id__in=artist_ids)
+                                | Q(album__main_artists__id__in=artist_ids)
+                        )
+                    )
+                    .values_list('id', flat=True)
+                    .order_by('-id')[:limit]
                 )
+                if artist_track_ids:
+                    for t in base_qs.filter(id__in=artist_track_ids).order_by('-id'):
+                        if t.id not in seen_ids and len(collected) < limit:
+                            collected.append(t)
+                            seen_ids.add(t.id)
 
-            qs = base_qs.filter(direct_q).order_by('-id')
-            if limit:
-                qs = qs[:limit]
-            items = list(qs)
+            # ۲) اگر هنوز به limit نرسیدیم، عنوان ترک را جستجو کن
+            if len(collected) < limit:
+                title_qs = (
+                    base_qs.filter(title__icontains=query)
+                    .exclude(id__in=seen_ids)
+                    .order_by('-id')[: limit - len(collected)]
+                )
+                for t in title_qs:
+                    if t.id not in seen_ids and len(collected) < limit:
+                        collected.append(t)
+                        seen_ids.add(t.id)
 
-            if limit and len(items) < limit:
-                seen_ids = [t.id for t in items]
+            # ۳) در صورت نیاز از search_vector تکمیل کن
+            if len(collected) < limit:
                 extra_qs = (
                     base_qs.filter(search_vector=search_query)
                     .exclude(id__in=seen_ids)
                     .annotate(rank=SearchRank('search_vector', search_query))
-                    .order_by('-rank', '-id')[: limit - len(items)]
+                    .order_by('-rank', '-id')[: limit - len(collected)]
                 )
-                items.extend(list(extra_qs))
+                for t in extra_qs:
+                    if t.id not in seen_ids and len(collected) < limit:
+                        collected.append(t)
+                        seen_ids.add(t.id)
 
-            return items
+            return collected
 
         if category == 'video':
             qs = (
