@@ -60,6 +60,23 @@ logger = logging.getLogger(__name__)
 DEFAULT_LANDING_LIMIT = 10
 MAX_LANDING_LIMIT = 20
 
+_DOWNLOAD_INVALID_CHARS = re.compile(r'[\\/:*?"<>|\r\n\x00-\x1f]+')
+
+
+def build_track_download_filename(track):
+    ext = os.path.splitext(track.audio_file.name or "")[1].lower()
+    if ext not in {".mp3", ".flac", ".wav", ".m4a"}:
+        ext = ext or ".mp3"
+
+    raw_title = (track.title or "").strip()
+    clean_title = _DOWNLOAD_INVALID_CHARS.sub(" ", raw_title)
+    clean_title = re.sub(r"\s+", " ", clean_title).strip(" .")
+    if not clean_title:
+        clean_title = track.slug or f"track-{track.pk}"
+
+    clean_title = clean_title[:180]
+    return f"{clean_title}{ext}"
+
 
 # ---------------------------------------------------------------------------
 # Audio streaming with HTTP Range support (seek در پلیر)
@@ -307,7 +324,6 @@ class AlbumViewSet(CommentableMixin, LikableMixin, viewsets.ModelViewSet):
                 object_id=OuterRef('pk')
             )
             qs = qs.annotate(is_liked=Exists(liked_subquery))
-
 
         if getattr(self, 'action', None) != 'download_zip':
             qs = qs.filter(album_type=self.album_type)
@@ -575,12 +591,15 @@ class TrackViewSet(LikableMixin, ReadOnlyModelViewSet):
             return Response({"detail": "شما اشتراک فعال برای دانلود این آهنگ را ندارید."},
                             status=status.HTTP_403_FORBIDDEN)
 
-        safe_filename = quote(track.audio_file.name.split("/")[-1])
+        download_filename = build_track_download_filename(track)
+        encoded_filename = quote(download_filename)
+        disposition = f'attachment; filename="{encoded_filename}"; filename*=UTF-8\'\'{encoded_filename}'
+
         return build_audio_range_response(
             request,
             track.audio_file.name,
             default_content_type='application/octet-stream',
-            disposition=f'attachment; filename="{safe_filename}"',
+            disposition=disposition,
         )
 
     @action(detail=False, methods=["get"], url_path="chosen")
