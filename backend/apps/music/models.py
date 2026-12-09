@@ -157,11 +157,11 @@ class AlbumType(models.TextChoices):
 
 class Album(TimeStampedModel):
     main_artists = models.ManyToManyField('Artist', blank=True, verbose_name=_("آرتیست‌های اصلی"), related_name="main_albums")
-    title = models.CharField(_("عنوان آلبوم"), max_length=300, blank=True, default="untitled")
-    title_fa = models.CharField(_("عنوان فارسی"), max_length=300, blank=True, null=True)
-    slug = models.SlugField(_("اسلاگ"), max_length=300, unique=True, blank=True, allow_unicode=True)
-    source_path = models.CharField(max_length=500, unique=True, blank=True, null=True)
-    cover_image = models.ImageField(_("تصویر آلبوم"), upload_to=album_cover_path, null=True, blank=True, validators=[FileExtensionValidator(["jpg", "jpeg", "png", "webp"])])
+    title = models.TextField(_("عنوان آلبوم"), blank=True, default="untitled")
+    title_fa = models.TextField(_("عنوان فارسی"), blank=True, null=True)
+    slug = models.SlugField(_("اسلاگ"), max_length=500, unique=True, blank=True, allow_unicode=True)
+    source_path = models.TextField(unique=True, blank=True, null=True)
+    cover_image = models.ImageField(_("تصویر آلبوم"),upload_to=album_cover_path,max_length=1000,null=True,blank=True,validators=[FileExtensionValidator(["jpg", "jpeg", "png", "webp"])],)
     release_year = models.PositiveIntegerField(_("سال انتشار"), null=True, blank=True)
     description = models.TextField(_("توضیحات نهایی آلبوم"), blank=True)
     status = models.CharField(_("وضعیت انتشار"), max_length=20, choices=PublishStatus.choices, default=PublishStatus.PUBLISHED, db_index=True)
@@ -169,7 +169,7 @@ class Album(TimeStampedModel):
     likes_count = models.PositiveIntegerField(_("تعداد لایک"), default=0)
     comments_count = models.PositiveIntegerField(_("تعداد کامنت"), default=0)
     album_type = models.CharField(_("نوع انتشار"), max_length=20, choices=AlbumType.choices, default=AlbumType.OFFICIAL, db_index=True)
-    search_vector = SearchVectorField(null=True, blank=True, editable=False)   # << اضافه شد
+    search_vector = SearchVectorField(null=True, blank=True, editable=False)
     objects = AlbumManager()
 
     class Meta:
@@ -313,12 +313,13 @@ class AlbumZipExport(models.Model):
 
 
 class Track(TimeStampedModel):
-    album = models.ForeignKey(Album, on_delete=models.CASCADE, related_name="tracks", null=True, blank=True, verbose_name=_("آلبوم"))
-    title = models.CharField(_("عنوان ترک"), max_length=300, blank=True, default="Untitled")
-    slug = models.SlugField(_("اسلاگ"), max_length=300, unique=True, blank=True, allow_unicode=True)
-    genre = models.ForeignKey(Genre, on_delete=models.SET_NULL, null=True, blank=True, related_name="tracks", verbose_name=_("ژانر"))
-    audio_file = models.FileField(_("فایل صوتی"), upload_to=track_audio_path, validators=[FileExtensionValidator(["mp3", "wav", "flac"])], max_length=500)
-    cover_image = models.ImageField(_("کاور اختصاصی ترک"), upload_to=track_cover_path, null=True, blank=True)
+    album = models.ForeignKey(Album, on_delete=models.CASCADE, related_name="tracks", null=True, blank=True,
+                              verbose_name=_("آلبوم"))
+    title = models.TextField(_("عنوان ترک"), blank=True, default="Untitled")
+    slug = models.SlugField(_("اسلاگ"), max_length=500, unique=True, blank=True, allow_unicode=True)
+    genre = models.ForeignKey(Genre, on_delete=models.SET_NULL, null=True, blank=True, related_name="tracks",verbose_name=_("ژانر"))
+    audio_file = models.FileField(_("فایل صوتی"),upload_to=track_audio_path,validators=[FileExtensionValidator(["mp3", "wav", "flac"])],max_length=1000,)
+    cover_image = models.ImageField(_("کاور اختصاصی ترک"),upload_to=track_cover_path,max_length=1000,null=True,blank=True,)
     release_date = models.DateField(_("تاریخ انتشار ترک"), null=True, blank=True)
     artists = models.ManyToManyField(Artist, related_name="participated_tracks", blank=True, verbose_name=_("آرتیست‌های مشارکت‌کننده"))
     duration_ms = models.PositiveIntegerField(_("مدت زمان (میلی‌ثانیه)"), null=True, blank=True)

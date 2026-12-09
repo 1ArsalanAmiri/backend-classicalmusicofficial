@@ -29,7 +29,7 @@ from apps.common.models import PublishStatus
 logger = logging.getLogger(__name__)
 
 TRACK_TITLE_MAX_LENGTH = Track._meta.get_field('title').max_length
-TRACK_SLUG_MAX_LENGTH = Track._meta.get_field('slug').max_length
+TRACK_SLUG_MAX_LENGTH = Track._meta.get_field('slug').max_length or 500
 
 FTP_UPLOAD_CONCURRENCY = 4
 
@@ -70,10 +70,9 @@ def _extract_audio_members(archive, temp_dir):
 
 
 def _build_unique_track_slug(title: str) -> str:
-
     unique_suffix = uuid.uuid4().hex[:8]
     max_base_length = max(TRACK_SLUG_MAX_LENGTH - (len(unique_suffix) + 1), 1)
-    base_slug = slugify(title, allow_unicode=True)[:max_base_length]
+    base_slug = slugify(title or "", allow_unicode=True)[:max_base_length]
     return f"{base_slug}-{unique_suffix}" if base_slug else f"track-{unique_suffix}"
 
 
@@ -204,12 +203,12 @@ def process_album_archive_task(self, upload_record_id: int):
                             f"خطا در استخراج کاور از {filename}: {type(cover_error).__name__}: {cover_error}"
                         )
 
-                # -------- Metadata Extraction --------
-                raw_title_list = audio_meta.get("title", [filename])
-                raw_title = raw_title_list[0] if raw_title_list else filename
-                safe_title = (str(raw_title) or "Untitled").strip()[:TRACK_TITLE_MAX_LENGTH]
+                        # -------- Metadata Extraction --------
+                        raw_title_list = audio_meta.get("title", [filename])
+                        raw_title = raw_title_list[0] if raw_title_list else filename
+                        safe_title = (str(raw_title) if raw_title is not None else "").strip() or "Untitled"
 
-                safe_slug = _build_unique_track_slug(safe_title)
+                        safe_slug = _build_unique_track_slug(safe_title)
 
                 raw_track_number_list = audio_meta.get("tracknumber", [str(index + 1)])
                 raw_track_number = raw_track_number_list[0] if raw_track_number_list else str(index + 1)
