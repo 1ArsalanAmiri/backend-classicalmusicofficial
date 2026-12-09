@@ -28,7 +28,6 @@ from apps.common.models import PublishStatus
 
 logger = logging.getLogger(__name__)
 
-TRACK_TITLE_MAX_LENGTH = Track._meta.get_field('title').max_length
 TRACK_SLUG_MAX_LENGTH = Track._meta.get_field('slug').max_length or 500
 
 FTP_UPLOAD_CONCURRENCY = 4
@@ -48,10 +47,6 @@ def _is_macos_junk(name):
 
 
 def _extract_audio_members(archive, temp_dir):
-    """
-    فقط فایل‌های صوتی را استخراج می‌کند (نه کل آرشیو) و قبل از شروع، فضای دیسک را چک می‌کند.
-    archive می‌تواند ZipFile یا RarFile باشد (هر دو infolist/extract دارند).
-    """
     members = [
         m for m in archive.infolist()
         if not m.is_dir()
@@ -66,7 +61,10 @@ def _extract_audio_members(archive, temp_dir):
             f"فضای آزاد {free / 1024 ** 3:.1f} گیگ."
         )
     for m in members:
-        archive.extract(m, temp_dir)
+        try:
+            archive.extract(m, temp_dir)
+        except (rarfile.BadRarFile, zipfile.BadZipFile) as exc:
+            logger.warning("Corrupt/incomplete member %s in archive: %s", m.filename, exc)
 
 
 def _build_unique_track_slug(title: str) -> str:
@@ -203,16 +201,16 @@ def process_album_archive_task(self, upload_record_id: int):
                             f"خطا در استخراج کاور از {filename}: {type(cover_error).__name__}: {cover_error}"
                         )
 
-                        # -------- Metadata Extraction --------
-                        try:
-                            raw_title_list = audio_meta.get("title", [filename]) if audio_meta else [filename]
-                            raw_title = raw_title_list[0] if raw_title_list else filename
-                            title_str = str(raw_title).strip() if raw_title is not None else ""
-                            safe_title = title_str or os.path.splitext(filename)[0] or "Untitled"
-                        except Exception:
-                            safe_title = os.path.splitext(filename)[0] or "Untitled"
+                # -------- Metadata Extraction --------
+                try:
+                    raw_title_list = audio_meta.get("title", [filename]) if audio_meta else [filename]
+                    raw_title = raw_title_list[0] if raw_title_list else filename
+                    title_str = str(raw_title).strip() if raw_title is not None else ""
+                    safe_title = title_str or os.path.splitext(filename)[0] or "Untitled"
+                except Exception:
+                    safe_title = os.path.splitext(filename)[0] or "Untitled"
 
-                        safe_slug = _build_unique_track_slug(safe_title)
+                safe_slug = _build_unique_track_slug(safe_title)
 
                 raw_track_number_list = audio_meta.get("tracknumber", [str(index + 1)])
                 raw_track_number = raw_track_number_list[0] if raw_track_number_list else str(index + 1)
