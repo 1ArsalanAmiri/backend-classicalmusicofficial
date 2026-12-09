@@ -1,12 +1,15 @@
+import hashlib
+from django.core.cache import cache
+from django.contrib.postgres.search import SearchQuery, SearchRank, TrigramSimilarity
+from django.db.models import Q, Value
+from django.db.models.functions import Greatest, Coalesce
+from django.utils.text import slugify
+from rest_framework import generics
 from rest_framework.exceptions import ValidationError
 from rest_framework.pagination import PageNumberPagination
 from rest_framework.permissions import AllowAny
 from rest_framework.response import Response
 from rest_framework.views import APIView
-from rest_framework import generics
-from django.contrib.postgres.search import SearchQuery, SearchRank, TrigramSimilarity
-from django.db.models.functions import Greatest, Coalesce
-from django.db.models import Q
 from drf_spectacular.utils import extend_schema, OpenApiParameter
 from drf_spectacular.types import OpenApiTypes
 
@@ -20,12 +23,11 @@ from apps.common.models import PublishStatus
 from apps.subscriptions.services import user_has_stream_access, user_has_all_access
 
 MIN_QUERY_LENGTH = 3
-
 DEFAULT_GLOBAL_LIMIT = 5
 MAX_GLOBAL_LIMIT = 20
-
-RANK_THRESHOLD = 0.1
-ARTIST_FANOUT_CAP = 100
+RANK_THRESHOLD = 0.05
+ARTIST_FANOUT_CAP = 25
+SEARCH_CACHE_TTL = 180  # ۳ دقیقه
 
 SINGLE_CATEGORIES = ('album', 'playlist', 'track', 'video', 'article', 'artist')
 
@@ -33,10 +35,10 @@ SINGLE_CATEGORIES = ('album', 'playlist', 'track', 'video', 'article', 'artist')
 def get_similarity_threshold(query: str) -> float:
     length = len(query)
     if length <= 4:
-        return 0.1
+        return 0.2
     if length <= 6:
-        return 0.15
-    return 0.2
+        return 0.25
+    return 0.3
 
 
 class SearchResultsPagination(PageNumberPagination):
@@ -53,16 +55,27 @@ class BaseSearchMixin:
 
     def _matched_artist_ids(self, query):
         threshold = get_similarity_threshold(query)
-        return list(
-            Artist.objects.annotate(
+        # ابتدا با icontains کاندیدها را محدود می‌کنیم تا trigram روی کل جدول اسکن نکند
+        qs = Artist.objects.filter(
+            Q(name__icontains=query) | Q(nickname__icontains=query)
+        )
+        ids = list(qs.values_list('id', flat=True)[:ARTIST_FANOUT_CAP])
+        if len(ids) >= ARTIST_FANOUT_CAP:
+            return ids
+
+        extra_ids = list(
+            Artist.objects.exclude(id__in=ids)
+            .annotate(
                 similarity=Greatest(
                     TrigramSimilarity('name', query),
-                    Coalesce(TrigramSimilarity('nickname', query), 0.0),
+                    Coalesce(TrigramSimilarity('nickname', query), Value(0.0)),
                 )
-            ).filter(
-                similarity__gt=threshold
-            ).order_by('-similarity').values_list('id', flat=True)[:ARTIST_FANOUT_CAP]
+            )
+            .filter(similarity__gt=threshold)
+            .order_by('-similarity')
+            .values_list('id', flat=True)[:ARTIST_FANOUT_CAP - len(ids)]
         )
+        return ids + extra_ids
 
     def _serializer_class_for(self, category):
         return {
@@ -96,47 +109,80 @@ class BaseSearchMixin:
     def _build_queryset(self, query, category, matched_artist_ids=None):
         search_query = SearchQuery(query, config='simple', search_type='websearch')
         similarity_threshold = get_similarity_threshold(query)
+        artist_ids = matched_artist_ids or []
 
         if category in ('album', 'playlist'):
             album_type = AlbumType.OFFICIAL if category == 'album' else AlbumType.EDITORIAL_PLAYLIST
-            return Album.objects.filter(
-                status=PublishStatus.PUBLISHED,
-                album_type=album_type,
-            ).prefetch_related('main_artists').annotate(
-                rank=SearchRank('search_vector', search_query),
-                similarity=TrigramSimilarity('title', query),
-            ).filter(
-                Q(rank__gte=RANK_THRESHOLD) | Q(similarity__gt=similarity_threshold) |
-                Q(main_artists__id__in=matched_artist_ids or [])
-            ).distinct().order_by('-rank', '-similarity', '-id')
+            q_filter = (
+                Q(title__icontains=query)
+                | Q(search_vector=search_query)
+                | Q(similarity__gt=similarity_threshold)
+            )
+            if artist_ids:
+                q_filter |= Q(main_artists__id__in=artist_ids)
+
+            return (
+                Album.objects.filter(
+                    status=PublishStatus.PUBLISHED,
+                    album_type=album_type,
+                )
+                .prefetch_related('main_artists')
+                .annotate(
+                    rank=Coalesce(SearchRank('search_vector', search_query), Value(0.0)),
+                    similarity=TrigramSimilarity('title', query),
+                )
+                .filter(q_filter)
+                .order_by('-rank', '-similarity', '-id')
+            )
 
         if category == 'track':
-            return Track.objects.filter(
-                status=PublishStatus.PUBLISHED,
-            ).select_related('album').prefetch_related(
-                'artists', 'album__main_artists'
-            ).annotate(
-                rank=SearchRank('search_vector', search_query),
-                similarity=TrigramSimilarity('title', query),
-            ).filter(
-                Q(rank__gte=RANK_THRESHOLD) | Q(similarity__gt=similarity_threshold) |
-                Q(artists__id__in=matched_artist_ids or []) | Q(album__main_artists__id__in=matched_artist_ids or [])
-            ).distinct().order_by('-rank', '-similarity', '-id')
+            q_filter = (
+                Q(title__icontains=query)
+                | Q(search_vector=search_query)
+                | Q(similarity__gt=similarity_threshold)
+            )
+            if artist_ids:
+                q_filter |= (
+                    Q(artists__id__in=artist_ids)
+                    | Q(album__main_artists__id__in=artist_ids)
+                )
+
+            return (
+                Track.objects.filter(status=PublishStatus.PUBLISHED)
+                .select_related('album')
+                .prefetch_related('artists', 'album__main_artists')
+                .annotate(
+                    rank=Coalesce(SearchRank('search_vector', search_query), Value(0.0)),
+                    similarity=TrigramSimilarity('title', query),
+                )
+                .filter(q_filter)
+                .order_by('-rank', '-similarity', '-id')
+            )
 
         if category == 'video':
-            return Video.objects.filter(
-                status=PublishStatus.PUBLISHED,
-            ).prefetch_related('artists').annotate(
-                similarity=TrigramSimilarity('title', query),
-            ).filter(similarity__gt=similarity_threshold).order_by('-similarity', '-id')
+            return (
+                Video.objects.filter(status=PublishStatus.PUBLISHED)
+                .prefetch_related('artists')
+                .annotate(similarity=TrigramSimilarity('title', query))
+                .filter(Q(title__icontains=query) | Q(similarity__gt=similarity_threshold))
+                .order_by('-similarity', '-id')
+            )
 
         if category == 'artist':
-            return Artist.objects.annotate(
-                similarity=Greatest(
-                    TrigramSimilarity('name', query),
-                    Coalesce(TrigramSimilarity('nickname', query), 0.0),
+            return (
+                Artist.objects.annotate(
+                    similarity=Greatest(
+                        TrigramSimilarity('name', query),
+                        Coalesce(TrigramSimilarity('nickname', query), Value(0.0)),
+                    )
                 )
-            ).filter(similarity__gt=similarity_threshold).order_by('-similarity', '-id')
+                .filter(
+                    Q(name__icontains=query)
+                    | Q(nickname__icontains=query)
+                    | Q(similarity__gt=similarity_threshold)
+                )
+                .order_by('-similarity', '-id')
+            )
 
         return Post.objects.filter(
             is_published=True,
@@ -173,15 +219,25 @@ class GlobalSearchView(BaseSearchMixin, APIView):
         self._validate_query(query)
 
         limit = self._get_limit(request)
+        auth_tag = 'auth' if request.user.is_authenticated else 'anon'
+        cache_key = 'global_search:' + hashlib.md5(
+            f"{query}:{limit}:{auth_tag}".encode('utf-8')
+        ).hexdigest()
+
+        cached = cache.get(cache_key)
+        if cached is not None:
+            return Response({'query': query, 'results': cached})
+
         matched_artist_ids = self._matched_artist_ids(query)
 
         results = {}
         for category in SINGLE_CATEGORIES:
-            qs = self._build_queryset(query, category, matched_artist_ids)[:limit]
+            qs = list(self._build_queryset(query, category, matched_artist_ids)[:limit])
             serializer_class = self._serializer_class_for(category)
             context = self._context_for(request, category)
             results[category] = serializer_class(qs, many=True, context=context).data
 
+        cache.set(cache_key, results, SEARCH_CACHE_TTL)
         return Response({'query': query, 'results': results})
 
 
