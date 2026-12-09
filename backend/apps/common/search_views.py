@@ -1,4 +1,5 @@
 import hashlib
+import re
 from django.core.cache import cache
 from django.contrib.postgres.search import SearchQuery, SearchRank, TrigramSimilarity
 from django.db.models import Q, Value
@@ -21,7 +22,7 @@ from apps.content.serializers import LandingPostSerializer
 from apps.common.models import PublishStatus
 from apps.subscriptions.services import user_has_stream_access, user_has_all_access
 
-MIN_QUERY_LENGTH = 3
+MIN_QUERY_LENGTH = 2  # برای کلمات کوتاه فارسی مثل «نی»، «ساز»، «شب» مناسب‌تر است
 DEFAULT_GLOBAL_LIMIT = 5
 MAX_GLOBAL_LIMIT = 20
 RANK_THRESHOLD = 0.05
@@ -30,14 +31,54 @@ SEARCH_CACHE_TTL = 180  # ۳ دقیقه
 
 SINGLE_CATEGORIES = ('album', 'playlist', 'track', 'video', 'article', 'artist')
 
+_ARABIC_TO_PERSIAN_MAP = str.maketrans({
+    'ي': 'ی',
+    'ى': 'ی',
+    'ك': 'ک',
+    'ؤ': 'و',
+    'إ': 'ا',
+    'أ': 'ا',
+    'آ': 'ا',
+    'ة': 'ه',
+    'ۀ': 'ه',
+    '\u200c': ' ',  # نیم‌فاصله به فاصله ساده برای تطابق راحت‌تر
+})
+_MULTI_SPACE_RE = re.compile(r'\s+')
+_PERSIAN_CHAR_RE = re.compile(r'[\u0600-\u06FF]')
+
+
+def normalize_query(text: str) -> str:
+    if not text:
+        return ''
+    cleaned = text.strip().translate(_ARABIC_TO_PERSIAN_MAP)
+    cleaned = _MULTI_SPACE_RE.sub(' ', cleaned).strip().lower()
+    return cleaned
+
+
+def _text_variants(query: str) -> list[str]:
+    """برگرداندن نسخه‌های محتمل (نسخه اصلی + نسخه با ی/ک عربی در صورت وجود حروف فارسی)."""
+    variants = [query]
+    if _PERSIAN_CHAR_RE.search(query):
+        alt = query.replace('ی', 'ي').replace('ک', 'ك')
+        if alt != query:
+            variants.append(alt)
+    return variants
+
+
+def _icontains_any(field_lookup: str, variants: list[str]) -> Q:
+    q = Q()
+    for v in variants:
+        q |= Q(**{f"{field_lookup}__icontains": v})
+    return q
+
 
 def get_similarity_threshold(query: str) -> float:
     length = len(query)
-    if length <= 4:
+    if length <= 3:
+        return 0.15
+    if length <= 5:
         return 0.2
-    if length <= 6:
-        return 0.25
-    return 0.3
+    return 0.25
 
 
 class SearchResultsPagination(PageNumberPagination):
@@ -54,15 +95,22 @@ class BaseSearchMixin:
 
     def _matched_artist_ids(self, query):
         threshold = get_similarity_threshold(query)
-        # ابتدا با icontains کاندیدها را محدود می‌کنیم تا trigram روی کل جدول اسکن نکند
-        qs = Artist.objects.filter(
-            Q(name__icontains=query) | Q(nickname__icontains=query)
-        )
-        ids = list(qs.values_list('id', flat=True)[:ARTIST_FANOUT_CAP])
+        variants = _text_variants(query)
+
+        # مرحله سریع: تطابق مستقیم روی name و nickname (و در صورت وجود title_fa/فیلدهای مشابه فقط در صورت نیاز)
+        direct_q = _icontains_any('name', variants) | _icontains_any('nickname', variants)
+        ids = list(Artist.objects.filter(direct_q).values_list('id', flat=True)[:ARTIST_FANOUT_CAP])
         if len(ids) >= ARTIST_FANOUT_CAP:
             return ids
 
-        extra_ids = list(
+        # جستجوی شباهت تری‌گرام برای خطای تایپی یا املای نزدیک
+        sim_q = Q()
+        for v in variants:
+            sim_q |= Q(similarity__gt=threshold)
+            # یک کوئری واحد با بیشترین شباهت روی variants
+            break
+
+        extra_qs = (
             Artist.objects.exclude(id__in=ids)
             .annotate(
                 similarity=Greatest(
@@ -72,8 +120,17 @@ class BaseSearchMixin:
             )
             .filter(similarity__gt=threshold)
             .order_by('-similarity')
-            .values_list('id', flat=True)[:ARTIST_FANOUT_CAP - len(ids)]
         )
+        if len(variants) > 1:
+            alt = variants[1]
+            extra_qs = extra_qs.annotate(
+                similarity_alt=Greatest(
+                    TrigramSimilarity('name', alt),
+                    Coalesce(TrigramSimilarity('nickname', alt), Value(0.0)),
+                )
+            ).filter(Q(similarity__gt=threshold) | Q(similarity_alt__gt=threshold))
+
+        extra_ids = list(extra_qs.values_list('id', flat=True)[:ARTIST_FANOUT_CAP - len(ids)])
         return ids + extra_ids
 
     def _serializer_class_for(self, category):
@@ -108,10 +165,15 @@ class BaseSearchMixin:
     def _build_queryset(self, query, category, matched_artist_ids=None, limit=None):
         search_query = SearchQuery(query, config='simple', search_type='websearch')
         artist_ids = matched_artist_ids or []
+        variants = _text_variants(query)
 
         if category in ('album', 'playlist'):
             album_type = AlbumType.OFFICIAL if category == 'album' else AlbumType.EDITORIAL_PLAYLIST
-            q_filter = Q(title__icontains=query) | Q(search_vector=search_query)
+            q_filter = (
+                _icontains_any('title', variants)
+                | _icontains_any('title_fa', variants)
+                | Q(search_vector=search_query)
+            )
             if artist_ids:
                 q_filter |= Q(main_artists__id__in=artist_ids)
 
@@ -134,27 +196,28 @@ class BaseSearchMixin:
                 .select_related('album')
                 .prefetch_related('artists', 'album__main_artists')
             )
+            title_q = _icontains_any('title', variants)
 
             if not limit:
-                direct_q = Q(title__icontains=query)
+                direct_q = title_q
                 if artist_ids:
                     direct_q |= (
-                            Q(artists__id__in=artist_ids)
-                            | Q(album__main_artists__id__in=artist_ids)
+                        Q(artists__id__in=artist_ids)
+                        | Q(album__main_artists__id__in=artist_ids)
                     )
                 return list(base_qs.filter(direct_q).order_by('-id').distinct())
 
             collected = []
             seen_ids = set()
 
-            # ۱) اگر آرتیست مچ شده، مستقیماً از جداول واسط IDها را بکش (بسیار سریع)
+            # ۱) ترک‌های مرتبط با آرتیست‌های مچ‌شده
             if artist_ids:
                 artist_track_ids = list(
                     Track.objects.filter(
                         Q(status=PublishStatus.PUBLISHED)
                         & (
-                                Q(artists__id__in=artist_ids)
-                                | Q(album__main_artists__id__in=artist_ids)
+                            Q(artists__id__in=artist_ids)
+                            | Q(album__main_artists__id__in=artist_ids)
                         )
                     )
                     .values_list('id', flat=True)
@@ -166,10 +229,10 @@ class BaseSearchMixin:
                             collected.append(t)
                             seen_ids.add(t.id)
 
-            # ۲) اگر هنوز به limit نرسیدیم، عنوان ترک را جستجو کن
+            # ۲) جستجو در عنوان ترک
             if len(collected) < limit:
                 title_qs = (
-                    base_qs.filter(title__icontains=query)
+                    base_qs.filter(title_q)
                     .exclude(id__in=seen_ids)
                     .order_by('-id')[: limit - len(collected)]
                 )
@@ -178,7 +241,7 @@ class BaseSearchMixin:
                         collected.append(t)
                         seen_ids.add(t.id)
 
-            # ۳) در صورت نیاز از search_vector تکمیل کن
+            # ۳) تکمیل با search_vector در صورت نیاز
             if len(collected) < limit:
                 extra_qs = (
                     base_qs.filter(search_vector=search_query)
@@ -197,7 +260,7 @@ class BaseSearchMixin:
             qs = (
                 Video.objects.filter(status=PublishStatus.PUBLISHED)
                 .prefetch_related('artists')
-                .filter(title__icontains=query)
+                .filter(_icontains_any('title', variants))
                 .order_by('-id')
             )
             return qs[:limit] if limit else qs
@@ -212,8 +275,8 @@ class BaseSearchMixin:
                     )
                 )
                 .filter(
-                    Q(name__icontains=query)
-                    | Q(nickname__icontains=query)
+                    _icontains_any('name', variants)
+                    | _icontains_any('nickname', variants)
                     | Q(similarity__gt=threshold)
                 )
                 .order_by('-similarity', '-id')
@@ -221,8 +284,7 @@ class BaseSearchMixin:
             return qs[:limit] if limit else qs
 
         qs = Post.objects.filter(
-            is_published=True,
-            title__icontains=query,
+            Q(is_published=True) & _icontains_any('title', variants)
         ).order_by('-created_at')
         return qs[:limit] if limit else qs
 
@@ -252,7 +314,7 @@ class GlobalSearchView(BaseSearchMixin, APIView):
         tags=['Search'],
     )
     def get(self, request):
-        query = request.query_params.get('q', '').strip().lower()
+        query = normalize_query(request.query_params.get('q', ''))
         self._validate_query(query)
 
         limit = self._get_limit(request)
@@ -284,7 +346,7 @@ class CategorySearchView(BaseSearchMixin, generics.ListAPIView):
     filter_backends = []
 
     def _get_query_and_category(self):
-        query = self.request.query_params.get('q', '').strip().lower()
+        query = normalize_query(self.request.query_params.get('q', ''))
         category = self.request.query_params.get('type', '').strip().lower()
         return query, category
 
